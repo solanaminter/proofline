@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { buildTaskPack } from "@/lib/engine";
+import { buildTaskPackZip } from "@/lib/taskpack";
 import type { AnalyzeResult } from "@/lib/types";
 
 function isAnalyzeResult(value: unknown): value is AnalyzeResult {
@@ -40,7 +40,7 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const zip = await buildTaskPack(result);
+  const zip = await buildTaskPackZip(result);
   return new Response(new Uint8Array(zip), {
     headers: {
       "Content-Type": "application/zip",

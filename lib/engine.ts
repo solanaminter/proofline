@@ -6,6 +6,7 @@
  *  buildTaskPack: export the result as a Bob-ready task-pack ZIP.
  */
 import JSZip from "jszip";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,10 +17,13 @@ import {
   RepoRef,
 } from "./types";
 import { downloadRepoZip } from "./repo";
-import { parseZip } from "./parse";
+import { parseZip, type ParsedRepo } from "./parse";
 import { rankFiles } from "./rank";
 import { buildPlan } from "./plan";
 import { buildTaskPackZip } from "./taskpack";
+
+const FIXTURE_ZIP_DATE = new Date("2000-01-01T00:00:00Z");
+let lastParse: { key: string; result: Promise<ParsedRepo> } | undefined;
 
 async function readdirRecursive(dir: string): Promise<string[]> {
   const out: string[] = [];
@@ -35,15 +39,15 @@ async function readdirRecursive(dir: string): Promise<string[]> {
   return out.sort();
 }
 
-/** Resolve a fixture directory across dev and serverless layouts. */
-async function fixtureDir(name: FixtureName): Promise<string> {
+/** Resolve fixture data explicitly included by Next's output file tracing config. */
+async function fixtureDir(name: FixtureName, cwd: string): Promise<string> {
   const candidates = [
     // Serverless (Vercel): traced files keep the project layout at the task root.
-    path.join(process.cwd(), "fixtures", name),
+    path.join(cwd, "fixtures", name),
     // Local dev / standalone node: relative to this module in the source tree.
     fileURLToPath(new URL(`../fixtures/${name}/`, import.meta.url)),
     // Bundled fallback: relative to the .next server output.
-    path.join(process.cwd(), ".next", "server", "fixtures", name),
+    path.join(cwd, ".next", "server", "fixtures", name),
   ];
   for (const dir of candidates) {
     try {
@@ -58,13 +62,26 @@ async function fixtureDir(name: FixtureName): Promise<string> {
 
 /** Zip a handcrafted fixture directory in-memory (no network). */
 async function zipFixture(name: FixtureName): Promise<Buffer> {
-  const dir = await fixtureDir(name);
+  const dir = await fixtureDir(name, process.cwd());
   const zip = new JSZip();
   for (const rel of await readdirRecursive(dir)) {
     const content = await fs.readFile(path.join(dir, rel));
-    zip.file(rel, content);
+    zip.file(rel, content, { date: FIXTURE_ZIP_DATE, createFolders: false });
   }
   return zip.generateAsync({ type: "nodebuffer" });
+}
+
+function parseCurrentArchive(zip: Buffer, repo: RepoRef): Promise<ParsedRepo> {
+  const digest = createHash("sha256").update(zip).digest("hex");
+  const key = JSON.stringify([repo.owner, repo.name, repo.ref, digest]);
+  if (lastParse?.key === key) return lastParse.result;
+
+  const result = parseZip(zip, repo).catch((err) => {
+    if (lastParse?.result === result) lastParse = undefined;
+    throw err;
+  });
+  lastParse = { key, result };
+  return result;
 }
 
 export async function analyzeRepo(
@@ -90,7 +107,7 @@ export async function analyzeRepo(
     throw new Error("either repoUrl or fixtureName is required");
   }
 
-  const parsed = await parseZip(zip, repo);
+  const parsed = await parseCurrentArchive(zip, repo);
   const { nodes, edges } = rankFiles(parsed, opts.changeBrief);
   const planOut = buildPlan({
     nodes,
@@ -110,7 +127,7 @@ export async function analyzeRepo(
     testCommands: planOut.testCommands,
     runtimeMs: Date.now() - t0,
     usedFixture,
-    limits: parsed.limits,
+    limits: [...parsed.limits],
   };
 }
 

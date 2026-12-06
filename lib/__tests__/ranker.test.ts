@@ -1,5 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { analyzeRepo } from "../engine";
+import type { ParsedFile } from "../parse";
+import { rankFiles } from "../rank";
 import type { AnalyzeResult } from "../types";
 
 const BRIEF = "Add rate-limit feedback to the API client";
@@ -58,5 +60,29 @@ describe("ranker", () => {
       expect(ids.has(e.from), `edge from ${e.from}`).toBe(true);
       expect(ids.has(e.to), `edge to ${e.to}`).toBe(true);
     }
+  });
+
+  it("preserves symbol boundaries, reference counts and source ties when indexing exports", () => {
+    function file(path: string, content: string, exports: string[] = []): ParsedFile {
+      return { path, content, exports, kind: "file", imports: [], symbols: [], size: content.length };
+    }
+
+    const files = [
+      file("rate-a.ts", "rate rate rate", ["track", "eligibleA", "eligibleB", "eligibleC", "Rate$Tool"]),
+      file("rate-b.ts", "rate rate rate", ["track", "eligibleD", "eligibleE", "eligibleF", "eligibleG"]),
+      file("consumer.ts", "track$track étracké track track_more untrack TRACK"),
+      file("other.ts", "Rate$Tool Rate$ToolSuffix"),
+    ];
+    const { nodes } = rankFiles({ repo: { owner: "proofline", name: "test", ref: "test" }, files, scripts: {}, limits: [] }, "rate");
+    const symbolEvidence = (path: string) => nodes.find((n) => n.path === path)?.evidence.find((e) => e.type === "symbol-ref");
+
+    expect(symbolEvidence("consumer.ts")).toMatchObject({
+      source: "rate-a.ts",
+      detail: "uses 'track' exported by rate-a.ts (4 references)",
+    });
+    expect(symbolEvidence("other.ts")).toMatchObject({
+      source: "rate-a.ts",
+      detail: "uses 'Rate$Tool' exported by rate-a.ts (1 reference)",
+    });
   });
 });
