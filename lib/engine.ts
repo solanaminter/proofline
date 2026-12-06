@@ -39,15 +39,15 @@ async function readdirRecursive(dir: string): Promise<string[]> {
   return out.sort();
 }
 
-/** Resolve a fixture directory across dev and serverless layouts. */
-async function fixtureDir(name: FixtureName): Promise<string> {
+/** Resolve fixture data explicitly included by Next's output file tracing config. */
+async function fixtureDir(name: FixtureName, cwd: string): Promise<string> {
   const candidates = [
     // Serverless (Vercel): traced files keep the project layout at the task root.
-    path.join(process.cwd(), "fixtures", name),
+    path.join(cwd, "fixtures", name),
     // Local dev / standalone node: relative to this module in the source tree.
     fileURLToPath(new URL(`../fixtures/${name}/`, import.meta.url)),
     // Bundled fallback: relative to the .next server output.
-    path.join(process.cwd(), ".next", "server", "fixtures", name),
+    path.join(cwd, ".next", "server", "fixtures", name),
   ];
   for (const dir of candidates) {
     try {
@@ -62,7 +62,7 @@ async function fixtureDir(name: FixtureName): Promise<string> {
 
 /** Zip a handcrafted fixture directory in-memory (no network). */
 async function zipFixture(name: FixtureName): Promise<Buffer> {
-  const dir = await fixtureDir(name);
+  const dir = await fixtureDir(name, process.cwd());
   const zip = new JSZip();
   for (const rel of await readdirRecursive(dir)) {
     const content = await fs.readFile(path.join(dir, rel));
