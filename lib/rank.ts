@@ -12,12 +12,13 @@
  * Score < 25 -> strength "candidate" (honest weak-evidence label).
  */
 import { EvidenceItem, GraphEdge, RankedNode } from "./types";
-import { ParsedRepo } from "./parse";
+import { ParsedFile, ParsedRepo } from "./parse";
 import { tokenize, tokenMatch } from "./tokenize";
 
 const TOP_N = 12;
 const STRONG_CUTOFF = 25;
 const LEX_NORM = 12;
+const MIN_EXPORTS_TO_INDEX = 8;
 
 function base(p: string): string {
   return p.split("/").pop() ?? p;
@@ -41,8 +42,8 @@ function bfs(
 ): Map<string, number> {
   const dist = new Map<string, number>([[start, 0]]);
   const queue = [start];
-  while (queue.length > 0) {
-    const cur = queue.shift()!;
+  for (let i = 0; i < queue.length; i++) {
+    const cur = queue[i];
     const d = dist.get(cur)!;
     for (const nb of adj.get(cur) ?? []) {
       if (!dist.has(nb)) {
@@ -56,6 +57,36 @@ function bfs(
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function indexWordRefs(files: ParsedFile[], symbols: Set<string>) {
+  const refs = new Map<string, Map<string, number>>();
+  for (const file of files) {
+    const words = /\w+/g;
+    let match: RegExpExecArray | null;
+    while ((match = words.exec(file.content)) !== null) {
+      const word = match[0];
+      if (!symbols.has(word)) continue;
+      let paths = refs.get(word);
+      if (!paths) refs.set(word, (paths = new Map()));
+      paths.set(file.path, (paths.get(file.path) ?? 0) + 1);
+    }
+  }
+  return refs;
+}
+
+function* findSymbolRefs(files: ParsedFile[], symbol: string, source: string) {
+  let re: RegExp;
+  try {
+    re = new RegExp(`\\b${escapeRegExp(symbol)}\\b`, "g");
+  } catch {
+    return;
+  }
+  for (const file of files) {
+    if (file.path === source) continue;
+    const refs = file.content.match(re)?.length ?? 0;
+    if (refs > 0) yield [file.path, refs] as const;
+  }
 }
 
 export function rankFiles(
@@ -73,20 +104,19 @@ export function rankFiles(
   );
 
   // --- (1) lexical ---
-  const pathTokens = new Map<string, string[]>();
-  const contentTokens = new Map<string, string[]>();
   const lex = new Map<string, number>();
   const lexHits = new Map<string, { kw: string; hits: number }[]>();
+  const cfgHits = new Map<string, string[]>();
   for (const f of parsed.files) {
     const pt = tokenize(f.path);
     const ct = tokenize(f.content);
-    pathTokens.set(f.path, pt);
-    contentTokens.set(f.path, ct);
     let raw = 0;
     const hits: { kw: string; hits: number }[] = [];
+    const configKeywords: string[] = [];
     for (const kw of keywords) {
       const ph = countMatches(kw, pt);
       const ch = Math.min(countMatches(kw, ct), 15);
+      if (ch > 0 && f.kind === "config") configKeywords.push(kw);
       if (ph + ch > 0) {
         raw += 3 * ph + ch;
         hits.push({ kw, hits: ph + ch });
@@ -95,6 +125,7 @@ export function rankFiles(
     hits.sort((a, b) => b.hits - a.hits || (a.kw < b.kw ? -1 : 1));
     lex.set(f.path, clamp01(raw / LEX_NORM));
     lexHits.set(f.path, hits);
+    if (configKeywords.length > 0) cfgHits.set(f.path, configKeywords);
   }
 
   // --- import graph (undirected for distance) ---
@@ -128,25 +159,27 @@ export function rankFiles(
   // --- (3) symbol-ref: files referencing exports of hit files ---
   const symRaw = new Map<string, number>();
   const symEvidence = new Map<string, { from: string; symbol: string; refs: number }>();
+  const wordExports = new Set<string>();
+  for (const h of seeds) {
+    for (const e of h.exports) {
+      if (e.length >= 3 && !/\W/.test(e)) wordExports.add(e);
+    }
+  }
+  const wordRefs = wordExports.size >= MIN_EXPORTS_TO_INDEX
+    ? indexWordRefs(parsed.files, wordExports)
+    : undefined;
   for (const h of seeds) {
     for (const e of h.exports) {
       if (e.length < 3) continue;
-      let re: RegExp;
-      try {
-        re = new RegExp(`\\b${escapeRegExp(e)}\\b`, "g");
-      } catch {
-        continue;
-      }
-      for (const f of parsed.files) {
-        if (f.path === h.path) continue;
-        const m = f.content.match(re);
-        const refs = m ? m.length : 0;
-        if (refs > 0) {
-          const v = (lex.get(h.path) ?? 0) * Math.min(refs, 3);
-          if (v > (symRaw.get(f.path) ?? 0)) {
-            symRaw.set(f.path, v);
-            symEvidence.set(f.path, { from: h.path, symbol: e, refs });
-          }
+      const matches = wordRefs && wordExports.has(e)
+        ? wordRefs.get(e) ?? []
+        : findSymbolRefs(parsed.files, e, h.path);
+      for (const [path, refs] of matches) {
+        if (path === h.path) continue;
+        const v = (lex.get(h.path) ?? 0) * Math.min(refs, 3);
+        if (v > (symRaw.get(path) ?? 0)) {
+          symRaw.set(path, v);
+          symEvidence.set(path, { from: h.path, symbol: e, refs });
         }
       }
     }
@@ -168,19 +201,6 @@ export function rankFiles(
     }
   }
 
-  // --- (5) config signal ---
-  const cfgScore = new Map<string, number>();
-  const cfgHits = new Map<string, string[]>();
-  for (const f of parsed.files) {
-    if (f.kind !== "config") continue;
-    const matched: string[] = [];
-    for (const kw of keywords) {
-      if (countMatches(kw, contentTokens.get(f.path)!) > 0) matched.push(kw);
-    }
-    cfgScore.set(f.path, clamp01(matched.length / 4));
-    cfgHits.set(f.path, matched);
-  }
-
   // --- assemble ---
   interface Scored {
     path: string;
@@ -193,7 +213,8 @@ export function rankFiles(
     const im = impScore.get(p) ?? 0;
     const sy = symScore.get(p) ?? 0;
     const tc = testCover.has(p) ? 0.5 : 0;
-    const cf = cfgScore.get(p) ?? 0;
+    const ch = cfgHits.get(p) ?? [];
+    const cf = clamp01(ch.length / 4);
     const score = Math.round(
       100 * clamp01(0.55 * l + 0.2 * im + 0.12 * sy + 0.08 * tc + 0.05 * cf)
     );
@@ -239,7 +260,6 @@ export function rankFiles(
         reason: `covered by ${base(t)} — tests will exercise this change`,
       });
     }
-    const ch = cfgHits.get(p) ?? [];
     if (ch.length > 0) {
       const words = ch
         .slice(0, 3)

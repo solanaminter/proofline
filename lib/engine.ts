@@ -6,6 +6,7 @@
  *  buildTaskPack: export the result as a Bob-ready task-pack ZIP.
  */
 import JSZip from "jszip";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,10 +17,13 @@ import {
   RepoRef,
 } from "./types";
 import { downloadRepoZip } from "./repo";
-import { parseZip } from "./parse";
+import { parseZip, type ParsedRepo } from "./parse";
 import { rankFiles } from "./rank";
 import { buildPlan } from "./plan";
 import { buildTaskPackZip } from "./taskpack";
+
+const FIXTURE_ZIP_DATE = new Date("2000-01-01T00:00:00Z");
+let lastParse: { key: string; result: Promise<ParsedRepo> } | undefined;
 
 async function readdirRecursive(dir: string): Promise<string[]> {
   const out: string[] = [];
@@ -62,9 +66,22 @@ async function zipFixture(name: FixtureName): Promise<Buffer> {
   const zip = new JSZip();
   for (const rel of await readdirRecursive(dir)) {
     const content = await fs.readFile(path.join(dir, rel));
-    zip.file(rel, content);
+    zip.file(rel, content, { date: FIXTURE_ZIP_DATE, createFolders: false });
   }
   return zip.generateAsync({ type: "nodebuffer" });
+}
+
+function parseCurrentArchive(zip: Buffer, repo: RepoRef): Promise<ParsedRepo> {
+  const digest = createHash("sha256").update(zip).digest("hex");
+  const key = JSON.stringify([repo.owner, repo.name, repo.ref, digest]);
+  if (lastParse?.key === key) return lastParse.result;
+
+  const result = parseZip(zip, repo).catch((err) => {
+    if (lastParse?.result === result) lastParse = undefined;
+    throw err;
+  });
+  lastParse = { key, result };
+  return result;
 }
 
 export async function analyzeRepo(
@@ -90,7 +107,7 @@ export async function analyzeRepo(
     throw new Error("either repoUrl or fixtureName is required");
   }
 
-  const parsed = await parseZip(zip, repo);
+  const parsed = await parseCurrentArchive(zip, repo);
   const { nodes, edges } = rankFiles(parsed, opts.changeBrief);
   const planOut = buildPlan({
     nodes,
@@ -110,7 +127,7 @@ export async function analyzeRepo(
     testCommands: planOut.testCommands,
     runtimeMs: Date.now() - t0,
     usedFixture,
-    limits: parsed.limits,
+    limits: [...parsed.limits],
   };
 }
 

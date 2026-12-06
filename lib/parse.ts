@@ -171,22 +171,25 @@ export async function parseZip(
     if (path.length > 0) entries.push({ raw, path });
   }
 
-  const kept: { path: string; basename: string; text: string; size: number }[] =
-    [];
+  const candidates: { raw: string; path: string; basename: string }[] = [];
   for (const { raw, path } of entries) {
     const segments = path.split("/");
     const basename = segments[segments.length - 1];
     if (segments.some((s) => EXCLUDED_DIRS.has(s))) continue;
     if (!keepFile(basename)) continue;
-    const text = await zip.files[raw].async("string");
-    kept.push({ path, basename, text, size: Buffer.byteLength(text) });
+    candidates.push({ raw, path, basename });
   }
 
-  if (kept.length > MAX_FILES) {
+  if (candidates.length > MAX_FILES) {
     throw new RepoError(
       "too-large",
-      `repo has ${kept.length} source files (cap ${MAX_FILES})`
+      `repo has ${candidates.length} source files (cap ${MAX_FILES})`
     );
+  }
+  const kept: { path: string; basename: string; text: string; size: number }[] = [];
+  for (const { raw, path, basename } of candidates) {
+    const text = await zip.files[raw].async("string");
+    kept.push({ path, basename, text, size: Buffer.byteLength(text) });
   }
   const totalBytes = kept.reduce((s, f) => s + f.size, 0);
   if (totalBytes > MAX_SOURCE_BYTES) {
